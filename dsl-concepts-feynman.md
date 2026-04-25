@@ -1371,7 +1371,7 @@ backends:
 | `sqlite` | 本地硬盘存档 | 单机部署 / 轻量生产 |
 | `postgres` | 中心化数据库存档 | 多进程共享、正经生产 |
 
-路飞平台生产环境一律用 `postgres`（`langgraph-checkpoint-postgres` 已在依赖里）。
+平台生产环境一律用 `postgres`（`langgraph-checkpoint-postgres` 已在依赖里）。
 
 ### thread_id：存档位的"槽位"
 

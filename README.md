@@ -160,4 +160,4 @@ async for event in session.run({"user_input": "hello"}):
 
 ## License
 
-MIT
+[LICENSE](./LICENSE) — MIT
