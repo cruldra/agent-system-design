@@ -1,0 +1,372 @@
+apiVersion: agent.dsl/v0.1
+name: super-ip-agent
+metadata:
+  description: 抖音短视频 IP 克隆流水线 —— 提取文案→AI 改写→TTS→字幕→对口型→背景音乐→多平台发布
+  author: cruldra
+  tags: [video, douyin, pipeline]
+
+# ============================================================================
+# 可复用组件
+# ============================================================================
+
+components:
+  models:
+    doubao:
+      provider: volcengine
+      model: doubao-pro-32k
+      api_key_env: VOLCENGINE_API_KEY
+      temperature: 0.8
+
+  tools:
+    douyin_extract:
+      kind: http
+      method: GET
+      url: "http://internal-api/douyin/extract"
+      # args.url 会自动编码为 query 参数 ?url=...
+      output_schema:
+        type: object
+        properties:
+          copy: { type: string }
+
+    tts_synthesize:
+      kind: http
+      method: POST
+      url: "http://internal-api/tts"
+      output_schema:
+        type: object
+        properties:
+          audio_file: { type: string }
+
+    subtitle_generate:
+      kind: native
+      ref: "python://super_ip.subtitle:generate"
+      description: 基于语音+文案+样式生成带时间戳的字幕
+      output_schema:
+        type: array
+
+    ai_lipsync:
+      kind: http
+      method: POST
+      url: "http://internal-api/lipsync"
+
+    compose_final_video:
+      kind: native
+      ref: "python://super_ip.video:compose"
+      description: 合并对口型视频 + 字幕 + 背景音乐
+
+    multi_platform_publish:
+      kind: native
+      ref: "python://super_ip.publish:publish_all"
+      description: 根据 platforms 勾选情况批量发布到抖音/小红书/视频号
+
+# ============================================================================
+# 后端
+# ============================================================================
+
+backends:
+  filesystem:
+    kind: local_disk
+    root_dir: /var/lib/super-ip/workspaces
+    virtual_mode: true
+  checkpointer: sqlite
+
+# 所有可失败节点默认走这两条兜底，下面节点不再重复
+error_defaults:
+  on_error: error_notice
+  error_to: last_error
+
+# ============================================================================
+# 共享状态
+# ============================================================================
+
+state:
+  # 第 1 步
+  douyin_url:         { type: string, description: 抖音视频 URL }
+  raw_copy:           { type: string, description: 提取的原始文案 }
+  # 第 2 步
+  rewritten_copy:     { type: string, description: AI 改写后的文案 }
+  # 第 3 步
+  voice_preset:       { type: string, default: "w6" }
+  audio_file:         { type: file_ref }
+  # 第 4 步 —— 字幕样式是嵌套对象
+  subtitle_style:
+    type: object
+    default:
+      font_size: 3
+      font_color: "#FFFF00"
+      bg_color: "#000000"
+      bg_alpha: 60
+      v_margin: 0.5
+      h_margin: 1
+      bottom_offset: 15
+  subtitle_data:      { type: array }
+  # 第 5、6 步
+  source_video:       { type: file_ref }
+  lipsync_resolution: { type: string, default: "720P" }
+  lipsync_video:      { type: file_ref }
+  # 第 7 步
+  bgm_file:           { type: file_ref }
+  bgm_volume:         { type: number, default: 50 }
+  final_video:        { type: file_ref }
+  # 第 8 步
+  publish_platforms:  { type: array, default: [] }
+  publish_results:    { type: object }
+  # 错误兜底
+  last_error:         { type: object }
+
+# ============================================================================
+# 节点
+# ============================================================================
+
+nodes:
+
+  # ---- 第 1 步：提取文案 ----
+  - id: input_url
+    type: ui_form
+    label: "第 1 步：输入抖音链接"
+    writes: [douyin_url]
+    fields:
+      douyin_url:
+        widget: text
+        label: 抖音视频地址
+        writes_to: douyin_url
+
+  - id: extract_copy
+    type: tool
+    label: 提取文案
+    tool: douyin_extract
+    reads:    [douyin_url]
+    writes:   [raw_copy]
+    args:     { url: "{{state.douyin_url}}" }
+    output_to: raw_copy
+    retry:    { max_attempts: 3, backoff: exponential }
+
+  - id: edit_raw_copy
+    type: ui_form
+    label: 校对原始文案
+    reads:  [raw_copy]
+    writes: [raw_copy]
+    fields:
+      raw_copy:
+        widget: textarea
+        label: 原始文案（可直接编辑）
+        writes_to: raw_copy
+        default: "{{state.raw_copy}}"
+
+  # ---- 第 2 步：AI 改写 ----
+  - id: ai_rewrite
+    type: llm
+    label: "第 2 步：AI 智能改写"
+    model: doubao
+    mode: transform
+    system_prompt: |
+      你是短视频文案改写专家。保留原意的前提下改写输入文案，使其更具网感和传播力，
+      长度不超过原文 1.2 倍。直接输出改写后的文案，不要任何前缀或解释。
+    input:
+      raw: "{{state.raw_copy}}"
+    output_to: rewritten_copy
+    reads:    [raw_copy]
+    writes:   [rewritten_copy]
+    retry:    { max_attempts: 2 }
+
+  - id: edit_rewritten
+    type: ui_form
+    label: 校对改写后文案
+    reads:  [rewritten_copy]
+    writes: [rewritten_copy]
+    fields:
+      rewritten_copy:
+        widget: textarea
+        label: 改写后文案（可直接编辑）
+        writes_to: rewritten_copy
+        default: "{{state.rewritten_copy}}"
+
+  # ---- 第 3 步：TTS ----
+  - id: tts_config
+    type: ui_form
+    label: "第 3 步：选择音色"
+    writes: [voice_preset]
+    fields:
+      voice_preset:
+        widget: select
+        label: 音色预设
+        writes_to: voice_preset
+        default: w6
+        options:
+          - { value: w6, label: "w6（温柔女声）" }
+          - { value: m3, label: "m3（磁性男声）" }
+
+  - id: generate_tts
+    type: tool
+    label: 生成语音
+    tool: tts_synthesize
+    reads:  [rewritten_copy, voice_preset]
+    writes: [audio_file]
+    args:
+      text:  "{{state.rewritten_copy}}"
+      voice: "{{state.voice_preset}}"
+    output_to: audio_file
+    retry:    { max_attempts: 3 }
+
+  # ---- 第 4 步：时间字幕 ----
+  - id: subtitle_config
+    type: ui_form
+    label: "第 4 步：字幕样式"
+    writes: [subtitle_style]
+    fields:
+      font_size:     { widget: slider, label: 字体大小,   writes_to: "subtitle_style.font_size",    min: 1, max: 10, step: 0.5, default: 3, unit: "%" }
+      font_color:    { widget: color,  label: 字体颜色,   writes_to: "subtitle_style.font_color",   default: "#FFFF00" }
+      bg_color:      { widget: color,  label: 背景颜色,   writes_to: "subtitle_style.bg_color",     default: "#000000" }
+      bg_alpha:      { widget: slider, label: 背景透明度, writes_to: "subtitle_style.bg_alpha",     min: 0, max: 100, default: 60, unit: "%" }
+      v_margin:      { widget: slider, label: 上下边距,   writes_to: "subtitle_style.v_margin",     min: 0, max: 5, step: 0.1, default: 0.5, unit: "%" }
+      h_margin:      { widget: slider, label: 左右边距,   writes_to: "subtitle_style.h_margin",     min: 0, max: 5, step: 0.1, default: 1, unit: "%" }
+      bottom_offset: { widget: slider, label: 距离底部,   writes_to: "subtitle_style.bottom_offset", min: 0, max: 50, default: 15, unit: "%" }
+
+  - id: generate_subtitle
+    type: tool
+    label: 生成时间字幕
+    tool: subtitle_generate
+    reads:  [audio_file, rewritten_copy, subtitle_style]
+    writes: [subtitle_data]
+    args:
+      audio: "{{state.audio_file}}"
+      text:  "{{state.rewritten_copy}}"
+      style: "{{state.subtitle_style}}"
+    output_to: subtitle_data
+
+  # ---- 第 5 步：上传源视频 ----
+  - id: upload_video
+    type: ui_form
+    label: "第 5 步：选择源视频"
+    writes: [source_video]
+    fields:
+      source_video:
+        widget: file_upload
+        label: 点击选择视频
+        writes_to: source_video
+        accept: video/*
+
+  # ---- 第 6 步：对口型 ----
+  - id: lipsync_config
+    type: ui_form
+    label: "第 6 步：清晰度"
+    writes: [lipsync_resolution]
+    fields:
+      lipsync_resolution:
+        widget: radio
+        label: 清晰度
+        writes_to: lipsync_resolution
+        default: "720P"
+        options:
+          - { value: "1080P", label: "1080P" }
+          - { value: "720P",  label: "720P"  }
+          - { value: "480P",  label: "480P"  }
+
+  - id: generate_lipsync
+    type: tool
+    label: AI 对口型
+    tool: ai_lipsync
+    reads:  [source_video, audio_file, lipsync_resolution]
+    writes: [lipsync_video]
+    args:
+      video:      "{{state.source_video}}"
+      audio:      "{{state.audio_file}}"
+      resolution: "{{state.lipsync_resolution}}"
+    output_to: lipsync_video
+    retry:    { max_attempts: 2 }
+
+  # ---- 第 7 步：背景音乐 + 合成 ----
+  - id: bgm_config
+    type: ui_form
+    label: "第 7 步：背景音乐"
+    writes: [bgm_file, bgm_volume]
+    fields:
+      bgm_file:
+        widget: file_upload
+        label: 上传背景音乐
+        writes_to: bgm_file
+        accept: audio/*
+      bgm_volume:
+        widget: slider
+        label: 音量
+        writes_to: bgm_volume
+        min: 0
+        max: 100
+        default: 50
+        unit: "%"
+
+  - id: compose
+    type: tool
+    label: 合成最终视频
+    tool: compose_final_video
+    reads:  [lipsync_video, subtitle_data, bgm_file, bgm_volume]
+    writes: [final_video]
+    args:
+      video:      "{{state.lipsync_video}}"
+      subtitles:  "{{state.subtitle_data}}"
+      bgm:        "{{state.bgm_file}}"
+      bgm_volume: "{{state.bgm_volume}}"
+    output_to: final_video
+
+  # ---- 第 8 步：自动发布 ----
+  - id: publish_config
+    type: ui_form
+    label: "第 8 步：选择发布平台"
+    writes: [publish_platforms]
+    fields:
+      publish_platforms:
+        widget: checkbox
+        label: 目标平台
+        writes_to: publish_platforms
+        options:
+          - { value: douyin,   label: 抖音 }
+          - { value: xhs,      label: 小红书 }
+          - { value: shipinhao, label: 视频号 }
+
+  - id: publish
+    type: tool
+    label: 一键发布
+    tool: multi_platform_publish
+    reads:  [final_video, rewritten_copy, publish_platforms]
+    writes: [publish_results]
+    args:
+      video:     "{{state.final_video}}"
+      caption:   "{{state.rewritten_copy}}"
+      platforms: "{{state.publish_platforms}}"
+    output_to: publish_results
+    retry:    { max_attempts: 2 }
+
+  # ---- 错误兜底 ----
+  - id: error_notice
+    type: ui_form
+    label: 运行出错
+    reads: [last_error]
+    fields:
+      _display:
+        widget: label
+        label: "错误：{{state.last_error.message}}（节点 {{state.last_error.node_id}}，重试 {{state.last_error.attempts}} 次后放弃）"
+
+# ============================================================================
+# 转移
+# ============================================================================
+
+entry: input_url
+
+transitions:
+  - { from: input_url,         decider: static, to: extract_copy     }
+  - { from: extract_copy,      decider: static, to: edit_raw_copy    }
+  - { from: edit_raw_copy,     decider: static, to: ai_rewrite       }
+  - { from: ai_rewrite,        decider: static, to: edit_rewritten   }
+  - { from: edit_rewritten,    decider: static, to: tts_config       }
+  - { from: tts_config,        decider: static, to: generate_tts     }
+  - { from: generate_tts,      decider: static, to: subtitle_config  }
+  - { from: subtitle_config,   decider: static, to: generate_subtitle }
+  - { from: generate_subtitle, decider: static, to: upload_video     }
+  - { from: upload_video,      decider: static, to: lipsync_config   }
+  - { from: lipsync_config,    decider: static, to: generate_lipsync }
+  - { from: generate_lipsync,  decider: static, to: bgm_config       }
+  - { from: bgm_config,        decider: static, to: compose          }
+  - { from: compose,           decider: static, to: publish_config   }
+  - { from: publish_config,    decider: static, to: publish          }
+  - { from: publish,           decider: static, to: __end__          }
+  - { from: error_notice,      decider: static, to: __end__          }

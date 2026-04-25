@@ -1,0 +1,386 @@
+apiVersion: agent.dsl/v0.1
+name: coding-agent
+metadata:
+  description: Claude Code / OpenCode 风格的编码智能体 —— deepagents 架构 + 自定义中间件 + 4 个专职 subagent
+  author: cruldra
+  tags: [coding, deepagents, sandbox]
+
+# ============================================================================
+# 可复用资源
+# ============================================================================
+
+components:
+
+  models:
+    sonnet:
+      provider: anthropic
+      model: claude-sonnet-4-6
+      max_retries: 10
+      timeout: 120
+
+  # ---- 工具（原生 + MCP，列示意不求全）----
+  tools:
+    # 文件系统工具由 FilesystemMiddleware(state_extension) 自动注入，此处不声明
+    # Todo 工具由 TodoListMiddleware 自动注入
+    # execute 工具由 Sandbox backend 提供
+    lsp_diagnose:
+      kind: mcp
+      server: lsp_mcp
+      name: diagnose
+    lsp_hover:
+      kind: mcp
+      server: lsp_mcp
+      name: hover
+    playwright_navigate:
+      kind: mcp
+      server: playwright
+      name: navigate
+    playwright_eval:
+      kind: mcp
+      server: playwright
+      name: evaluate
+    context7_docs:
+      kind: mcp
+      server: context7
+      name: query-docs
+    gitleaks_scan:
+      kind: native
+      ref: "python://coding_agent.tools.security:gitleaks_scan"
+    deploy_vercel:
+      kind: native
+      ref: "python://coding_agent.tools.deploy:vercel"
+    deploy_ssh:
+      kind: native
+      ref: "python://coding_agent.tools.deploy:ssh"
+    template_search:
+      kind: native
+      ref: "python://coding_agent.tools.templates:search"
+    template_fork:
+      kind: native
+      ref: "python://coding_agent.tools.templates:fork"
+
+  mcp_servers:
+    lsp_mcp:
+      transport: stdio
+      command: lsp-mcp-server
+      args: ["--workspace", "{{state.workspace}}"]
+    playwright:
+      transport: stdio
+      command: playwright-mcp
+    context7:
+      transport: http
+      url: "https://context7.example/mcp"
+
+  memory:
+    project_agents_md:
+      path: "{{state.workspace}}/AGENTS.md"
+    project_claude_md:
+      path: "{{state.workspace}}/CLAUDE.md"
+
+  skills:
+    coding_standards:
+      path: /opt/coding-agent/skills/
+
+  # ---- 中间件（这是新 schema 的验证重点）----
+  middleware:
+
+    # Deep Agents 内置：注入 todos / 文件系统 / 子代理 task 工具 + 扩展 state
+    todo_list:
+      hook: state_extension
+      ref: "python://deepagents.middleware.todos:TodoListMiddleware"
+      injects_tools: [write_todos]
+      extends_state:
+        todos: { type: todo_list }
+
+    filesystem:
+      hook: state_extension
+      ref: "python://deepagents.middleware.filesystem:FilesystemMiddleware"
+      injects_tools: [ls, read_file, write_file, edit_file, glob, grep, execute]
+      extends_state:
+        files_metadata: { type: object, reducer: merge }
+
+    anthropic_cache:
+      hook: wrap_model_call
+      ref: "python://deepagents.middleware.caching:AnthropicPromptCachingMiddleware"
+
+    # 逆向思维文档里的 24 个防护点，核心几条
+    diff_guard:                  # #8 过度修改
+      hook: wrap_tool_execution
+      target_tools: [edit_file, write_file]
+      ref: "python://coding_agent.mw:DiffGuard"
+      config: { max_lines: 50, on_exceed: require_hitl }
+
+    lsp_check_after_edit:        # #4 执行闭环 + #9 LSP
+      hook: wrap_tool_execution
+      target_tools: [edit_file, write_file]
+      after: true
+      ref: "python://coding_agent.mw:LspCheckAfterEdit"
+
+    path_allowlist:              # #11 沙箱越界
+      hook: wrap_tool_execution
+      target_tools: [read_file, write_file, edit_file, execute]
+      ref: "python://coding_agent.mw:PathAllowlist"
+      config: { workspace_from: state.workspace }
+
+    dangerous_cmd_guard:         # #12 shell 注入/删库
+      hook: wrap_tool_execution
+      target_tools: [execute]
+      ref: "python://coding_agent.mw:DangerousCmdGuard"
+      config:
+        deny_patterns: ["rm\\s+-rf\\s+/", "chmod\\s+777", "sudo\\s+"]
+        on_match: require_hitl
+
+    loop_detector:               # #5 死循环调试
+      hook: wrap_model_call
+      ref: "python://coding_agent.mw:LoopDetector"
+      config: { same_error_threshold: 3, on_detect: require_hitl }
+
+    token_quota:                 # #21 token 成本失控
+      hook: wrap_model_call
+      ref: "python://coding_agent.mw:TokenQuota"
+      config: { per_task_tokens: 500000 }
+
+    boundary_tag:                # #19 prompt injection 防护
+      hook: wrap_tool_execution
+      target_tools: [read_file, grep, web_fetch]
+      after: true
+      ref: "python://coding_agent.mw:BoundaryTag"
+      config: { open: "<user_file>", close: "</user_file>" }
+
+    style_check:                 # #7 项目规范
+      hook: wrap_tool_execution
+      target_tools: [write_file, edit_file]
+      ref: "python://coding_agent.mw:StyleCheck"
+
+    gitleaks:                    # #16 密钥泄露
+      hook: wrap_tool_execution
+      target_tools: [execute]
+      ref: "python://coding_agent.mw:GitleaksPreCommit"
+      config: { match_cmd: "^git\\s+commit" }
+
+    summarization_critical:      # #14 压缩保留 CRITICAL 标记
+      hook: wrap_model_call
+      ref: "python://coding_agent.mw:SummarizeKeepTags"
+      config: { keep_tags: ["[CRITICAL]", "[CONSTRAINT]", "[DECISION]"] }
+
+    template_retrieval:          # 模板库命中后注入 SystemMessage
+      hook: wrap_model_call
+      ref: "python://coding_agent.mw:TemplateRetrieval"
+      config: { only_first_turn: true, sim_threshold: 0.75, top_k: 3 }
+
+    # 会话开始/结束钩子
+    baseline_snapshot:           # #6 回归防范
+      hook: before_agent
+      ref: "python://coding_agent.mw:GitBranchBackup"
+
+  # ---- 4 个专职子代理（内联）----
+  subagents:
+
+    researcher:
+      inline:
+        apiVersion: agent.dsl/v0.1
+        name: coding-researcher
+        state:
+          messages: { type: message_list }
+          workspace: { type: string, scope: shared }
+        components:
+          models:
+            sonnet: { provider: anthropic, model: claude-sonnet-4-6 }
+          middleware:
+            filesystem: { hook: state_extension, ref: "python://deepagents.middleware.filesystem:FilesystemMiddleware" }
+            boundary_tag: { hook: wrap_tool_execution, target_tools: [read_file, grep], after: true, ref: "python://coding_agent.mw:BoundaryTag" }
+        nodes:
+          - id: think
+            type: llm
+            model: sonnet
+            mode: chat
+            system_prompt: "你只读分析；不要调 write_file / edit_file / execute。"
+            tools: [read_file, grep, glob, context7_docs]
+            middleware: [filesystem, boundary_tag]
+        transitions:
+          - { from: think, decider: static, to: __end__ }
+        entry: think
+
+    implementer:
+      inline:
+        apiVersion: agent.dsl/v0.1
+        name: coding-implementer
+        state:
+          messages: { type: message_list }
+          workspace: { type: string, scope: shared }
+        components: {}  # 省略，实际生产里继承主 agent 的 middleware
+        nodes:
+          - id: code
+            type: llm
+            model: sonnet
+            mode: chat
+            system_prompt: "你负责实现代码。每次 edit_file 后会自动跑 LSP 诊断，错误要当场修。"
+            tools: [read_file, write_file, edit_file, glob, grep, execute, lsp_diagnose, context7_docs]
+            middleware: [filesystem, diff_guard, lsp_check_after_edit, path_allowlist, style_check, boundary_tag]
+        transitions:
+          - { from: code, decider: static, to: __end__ }
+        entry: code
+
+    tester:
+      inline:
+        apiVersion: agent.dsl/v0.1
+        name: coding-tester
+        state:
+          messages: { type: message_list }
+          workspace: { type: string, scope: shared }
+        nodes:
+          - id: test
+            type: llm
+            model: sonnet
+            mode: chat
+            system_prompt: "你跑测试 + 浏览器验证。失败时返回详细错误签名供主代理决策。"
+            tools: [execute, playwright_navigate, playwright_eval, read_file]
+        transitions:
+          - { from: test, decider: static, to: __end__ }
+        entry: test
+
+    deployer:
+      inline:
+        apiVersion: agent.dsl/v0.1
+        name: coding-deployer
+        state:
+          messages: { type: message_list }
+          deploy_target: { type: string }
+        nodes:
+          - id: confirm
+            type: human_gate
+            prompt: "即将部署到 {{state.deploy_target}}，影响范围已检查，确认吗？"
+            allowed_decisions: [approve, reject]
+          - id: deploy
+            type: llm
+            model: sonnet
+            mode: chat
+            system_prompt: "调用 deploy_vercel 或 deploy_ssh 执行部署。"
+            tools: [deploy_vercel, deploy_ssh, execute]
+            interrupt_before: true
+        transitions:
+          - { from: confirm, decider: human, branches: { approve: deploy, reject: __end__ } }
+          - { from: deploy,  decider: static, to: __end__ }
+        entry: confirm
+
+# ============================================================================
+# Backend：沙箱
+# ============================================================================
+
+backends:
+  filesystem:
+    kind: sandbox
+    provider: daytona
+    config:
+      snapshot_key: "{{state.project_id}}"
+  checkpointer: postgres
+
+# 全局错误兜底
+error_defaults:
+  on_error: error_handoff
+  error_to: last_error
+
+# ============================================================================
+# 主 agent state
+# ============================================================================
+
+state:
+  messages:      { type: message_list }
+  user_id:       { type: string, scope: private, description: 运行时从 auth 注入 }
+  project_id:    { type: string, scope: private }
+  workspace:
+    type: string
+    description: sandbox 内的工作区根路径
+  last_error:    { type: object }
+
+# ============================================================================
+# 主 agent
+# ============================================================================
+
+entry: orchestrator
+
+nodes:
+
+  - id: orchestrator
+    type: llm
+    model: sonnet
+    mode: chat
+    system_prompt: |
+      你是主编码代理。遵循：
+      1. 模糊需求先反问，不要动手
+      2. 任何改动前先 write_todos 列清楚
+      3. 只读任务派给 researcher；改代码派给 implementer；测试派给 tester；部署派给 deployer
+      4. 用户中断信号出现立刻停下汇报
+    skills: [coding_standards]
+    memory: [project_agents_md, project_claude_md]
+    tools:
+      - template_search         # 首轮模板检索由 template_retrieval middleware 触发
+      - template_fork
+      - write_todos             # 由 todo_list middleware 注入（此处显式列出供可读性）
+      - read_file               # 由 filesystem middleware 注入
+      - write_file
+      - edit_file
+      - glob
+      - grep
+      - execute
+      - lsp_diagnose
+      - lsp_hover
+      - context7_docs
+      - gitleaks_scan
+    middleware:
+      - anthropic_cache
+      - template_retrieval
+      - summarization_critical
+      - token_quota
+      - loop_detector
+      - baseline_snapshot
+      - todo_list
+      - filesystem
+      - path_allowlist
+      - dangerous_cmd_guard
+      - diff_guard
+      - lsp_check_after_edit
+      - style_check
+      - boundary_tag
+      - gitleaks
+
+  # 把 4 个 subagent 显式暴露为节点，主 agent 通过 tool_call 调用
+  - id: delegate_researcher
+    type: sub_agent
+    subagent: researcher
+    pass_state_fields: [workspace, user_id, project_id]
+    collect_state_fields: []
+
+  - id: delegate_implementer
+    type: sub_agent
+    subagent: implementer
+    pass_state_fields: [workspace, user_id, project_id]
+    collect_state_fields: []
+
+  - id: delegate_tester
+    type: sub_agent
+    subagent: tester
+    pass_state_fields: [workspace, user_id, project_id]
+
+  - id: delegate_deployer
+    type: sub_agent
+    subagent: deployer
+    pass_state_fields: [workspace, user_id, project_id]
+
+  - id: error_handoff
+    type: ui_form
+    label: 运行出错
+    reads: [last_error]
+    fields:
+      _display:
+        widget: label
+        label: "错误：{{state.last_error.message}}（节点 {{state.last_error.node_id}}）"
+
+transitions:
+  # 主 agent 是 ReAct 循环 — 一个 chat 节点自包含，end 即结束
+  - { from: orchestrator,          decider: static, to: __end__ }
+  - { from: delegate_researcher,   decider: static, to: orchestrator }
+  - { from: delegate_implementer,  decider: static, to: orchestrator }
+  - { from: delegate_tester,       decider: static, to: orchestrator }
+  - { from: delegate_deployer,     decider: static, to: orchestrator }
+  - { from: error_handoff,         decider: static, to: __end__ }

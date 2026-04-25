@@ -1,0 +1,94 @@
+apiVersion: agent.dsl/v0.1
+name: seedance-text-to-video
+metadata:
+  description: ByteDance Seedance 2.0 文生视频（单工具包装）
+
+components:
+  tools:
+    seedance_generate:
+      kind: http
+      method: POST
+      url: "https://api.bytedance.com/seedance-2.0/text-to-video"
+      auth:
+        kind: bearer
+        token_env: BYTEDANCE_API_KEY    # 运行时从环境变量读，日志自动脱敏
+      output_schema:
+        type: object
+        properties:
+          video_url: { type: string }
+
+state:
+  prompt:              { type: string }
+  resolution:          { type: string, default: "720p" }
+  duration:            { type: number, default: 10 }
+  generate_audio:      { type: boolean, default: true }
+  end_user_id:         { type: string, default: "" }
+  additional_settings: { type: object, default: {} }
+  video_file:          { type: file_ref }
+
+entry: input
+
+nodes:
+  - id: input
+    type: ui_form
+    label: 输入参数
+    writes: [prompt, resolution, duration, generate_audio, end_user_id]
+    fields:
+      prompt:
+        widget: textarea
+        label: Prompt
+        writes_to: prompt
+      resolution:
+        widget: select
+        label: Resolution
+        writes_to: resolution
+        default: "720p"
+        options:
+          - { value: "480p",  label: "480p"  }
+          - { value: "720p",  label: "720p"  }
+          - { value: "1080p", label: "1080p" }
+      duration:
+        widget: number
+        label: "Duration (s)"
+        writes_to: duration
+        default: 10
+        min: 1
+        max: 30
+      generate_audio:
+        widget: toggle
+        label: Generate Audio
+        writes_to: generate_audio
+        default: true
+      end_user_id:
+        widget: text
+        label: End User Id
+        writes_to: end_user_id
+
+  - id: generate
+    type: tool
+    label: Run
+    tool: seedance_generate
+    reads:  [prompt, resolution, duration, generate_audio, end_user_id]
+    writes: [video_file]
+    args:
+      prompt:         "{{state.prompt}}"
+      resolution:     "{{state.resolution}}"
+      duration:       "{{state.duration}}"
+      generate_audio: "{{state.generate_audio}}"
+      end_user_id:    "{{state.end_user_id}}"
+    output_to: video_file
+    retry: { max_attempts: 2 }
+
+  - id: show_result
+    type: ui_form
+    label: 结果
+    reads: [video_file]
+    fields:
+      _display:
+        widget: label
+        label: "生成完成：{{state.video_file}}"
+
+transitions:
+  - { from: input,       decider: static, to: generate     }
+  - { from: generate,    decider: static, to: show_result  }
+  - { from: show_result, decider: static, to: __end__      }

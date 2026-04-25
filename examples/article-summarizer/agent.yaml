@@ -1,0 +1,120 @@
+# Article Summarizer — 展示 agent 包完整目录引用
+#
+# 目录结构：
+#   article-summarizer/
+#   ├── agent.yaml              ← 本文件
+#   ├── prompts/
+#   │   └── system.md           ← 外部提示词
+#   ├── skills/
+#   │   └── markdown-polish/
+#   │       └── SKILL.md        ← agentskills.io 格式
+#   ├── knowledge/
+#   │   └── tone/
+#   │       └── brand-voice.md  ← 语气知识库语料
+#   └── tools/
+#       └── fetch.py            ← python://tools.fetch:fetch_url 指向这里
+
+apiVersion: agent.dsl/v0.1
+name: article-summarizer
+metadata:
+  description: 抓取 URL 内容，按品牌调性输出 Markdown 摘要
+  author: cruldra
+
+components:
+  models:
+    gpt4:
+      provider: openai
+      model: gpt-4o
+      api_key_env: OPENAI_API_KEY
+
+  prompts:
+    system:
+      file: "prompts/system.md"        # 相对 agent.yaml
+      description: 主系统提示词，注入品牌语气与 Markdown 输出规范
+
+  tools:
+    fetch_url:
+      kind: native
+      ref: "python://tools.fetch:fetch_url"    # → tools/fetch.py:fetch_url
+      description: 抓取 URL 正文并转 Markdown
+      input_schema:
+        type: object
+        required: [url]
+        properties:
+          url: { type: string }
+
+  skills:
+    markdown_polish:
+      path: "skills/markdown-polish"   # 目录内必须有 SKILL.md
+      description: 规范化标题层级、列表、代码块
+
+  knowledge_bases:
+    brand_voice:
+      kind: file_store
+      root: "knowledge/tone"           # 整目录索引
+      indexer: markdown_chunks
+      top_k: 3
+
+  memory:
+    session_notes:
+      # 路径在运行时解析；包内不保存任何运行时数据
+      path: "{{config.data_dir}}/memory/session_notes"
+      kind: file_store
+
+backends:
+  filesystem: state
+  checkpointer: sqlite
+
+state:
+  input_url:    { type: string }
+  raw_markdown: { type: string }
+  summary:      { type: string }
+  messages:     { type: message_list }
+  last_error:   { type: object }
+
+error_defaults:
+  on_error: show_error
+  error_to: last_error
+
+entry: input_form
+
+nodes:
+  - id: input_form
+    type: ui_form
+    writes: [input_url]
+    fields:
+      url: { widget: text, label: 文章 URL, writes_to: input_url }
+
+  - id: fetch
+    type: tool
+    tool: fetch_url
+    args: { url: "{{state.input_url}}" }
+    output_to: raw_markdown
+
+  - id: summarize
+    type: llm
+    model: gpt4
+    mode: chat
+    system_prompt: { ref: system }          # 引用 components.prompts.system
+    skills: [markdown_polish]
+    memory: [session_notes]
+    reads: [raw_markdown]
+    writes: [messages, summary]
+
+  - id: result
+    type: ui_form
+    reads: [summary]
+    fields:
+      output: { widget: label, label: "{{state.summary}}" }
+
+  - id: show_error
+    type: ui_form
+    reads: [last_error]
+    fields:
+      err: { widget: label, label: "出错：{{state.last_error.message}}" }
+
+transitions:
+  - { from: input_form, decider: static, to: fetch }
+  - { from: fetch,      decider: static, to: summarize }
+  - { from: summarize,  decider: static, to: result }
+  - { from: result,     decider: static, to: __end__ }

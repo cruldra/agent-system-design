@@ -1,0 +1,190 @@
+# Parallel Research — 展示 fan_out / fan_in 两种并行模式
+#
+# 目录结构：
+#   parallel-research/
+#   ├── agent.yaml              ← 本文件
+#   ├── prompts/
+#   │   ├── researcher.md       ← 单语言调研员系统提示词
+#   │   └── comparator.md       ← 综合对比员系统提示词
+#   └── tools/
+#       ├── __init__.py
+#       └── reducers.py         ← fan_in.collect.strategy=reduce 可选用的合并函数
+#
+# 主流程（map 模式）：
+#   用户输入语言列表 → fan_out 按列表长度动态派发 N 个并行调研 → fan_in 收集 → 综合对比
+#
+# 如需改为静态模式（固定 3 路），把 dispatch 节点换成：
+#   - id: dispatch
+#     type: fan_out
+#     mode: static
+#     branches: [research_python, research_rust, research_go]
+#     join: merge_findings
+# 并为每种语言写一个独立的 llm 节点（共享同一 system_prompt 也可）。
+
+apiVersion: agent.dsl/v0.1
+name: parallel-research
+metadata:
+  description: 用户给一组编程语言 → 并行调研各语言的并发模型 → 综合对比报告
+  author: cruldra
+  tags: [example, fan_out, fan_in, benchmark]
+
+components:
+  models:
+    researcher_model:
+      provider: openai
+      model: gpt-4o-mini            # 分支用轻量模型省成本
+      api_key_env: OPENAI_API_KEY
+      temperature: 0.3
+
+    comparator_model:
+      provider: openai
+      model: gpt-4o                 # 综合对比用能力更强的模型
+      api_key_env: OPENAI_API_KEY
+      temperature: 0.2
+
+  prompts:
+    researcher: { file: "prompts/researcher.md" }
+    comparator: { file: "prompts/comparator.md" }
+
+  tools:
+    web_search:
+      kind: http
+      method: GET
+      url: "https://api.tavily.com/search"
+      auth:
+        kind: bearer
+        token_env: TAVILY_API_KEY
+      input_schema:
+        type: object
+        required: [query]
+        properties:
+          query: { type: string }
+
+backends:
+  filesystem: state
+  checkpointer: postgres            # 会话可长、多分支并发，用 postgres
+
+state:
+  # 输入
+  languages:
+    type: array
+    description: 用户输入的语言列表（如 ["Python", "Rust", "Go"]）
+    schema:
+      items: { type: string }
+
+  # 分支内部字段（只在 map 子图可见，不会污染主 state；此处仅为 schema 文档）
+  # current_language / findings 由 fan_out.map.item_key + 子图 writes 管理
+
+  # fan_in 合并结果
+  all_findings:
+    type: array
+    description: 每条分支返回一个 {language, summary} 对象
+    reducer: overwrite              # fan_in 一次性写入，无需累加 reducer
+
+  # 最终对比
+  comparison_report: { type: string }
+
+  # 错误
+  merge_errors: { type: object }
+  last_error:   { type: object }
+
+error_defaults:
+  on_error: show_error
+  error_to: last_error
+
+entry: input_form
+
+nodes:
+  # 步骤 1：收集语言列表
+  - id: input_form
+    type: ui_form
+    title: 要对比哪些语言的并发模型？
+    writes: [languages]
+    fields:
+      langs:
+        widget: text
+        label: 用逗号分隔（例：Python, Rust, Go）
+        writes_to: languages        # 运行时 split，或让 ui 组件返回数组
+
+  # 步骤 2：并行派发（map 模式）
+  - id: dispatch
+    type: fan_out
+    mode: map
+    map:
+      items: "{{ state.languages }}"    # 数组长度 = 分支数
+      each: research_one                # 每个元素跑这个子图节点
+      item_key: current_language        # 子图中通过 state.current_language 访问
+      concurrency: 4                    # 最多 4 个并发，防打爆上游 API
+    join: merge_findings
+
+  # 步骤 3：单语言调研（分支子图的唯一节点）
+  # 在 map 模式下，此节点会被 N 次实例化（每次 state.current_language 不同）
+  - id: research_one
+    type: llm
+    model: researcher_model
+    mode: chat
+    system_prompt: { ref: researcher }
+    tools: [web_search]
+    reads: [current_language]         # 读 item_key 注入的字段
+    writes: [findings]                # 写到分支独立 state，不影响主 state
+    retry:
+      max_attempts: 3                 # 单分支失败自动重试
+      backoff: exponential
+    # 分支内部出错由 on_partial_failure 统一裁决，不设 on_error
+
+  # 步骤 4：扇入合并
+  - id: merge_findings
+    type: fan_in
+    wait: all                         # 必须全部完成（少一门语言对比就没意义）
+    timeout: 600                      # 最多等 10 分钟
+    on_partial_failure: keep_partial  # 某门语言调研失败也出报告，失败信息汇总到 merge_errors
+    collect:
+      from_state: [findings]          # 从每个分支收 findings 字段
+      to: state.all_findings          # 合并到主 state
+      strategy: list                  # 直接 [branch1.findings, branch2.findings, ...]
+    error_to: merge_errors
+    reads: []
+    writes: [all_findings, merge_errors]
+
+  # 步骤 5：综合对比
+  - id: comparison
+    type: llm
+    model: comparator_model
+    mode: transform                   # 纯函数式：输入 all_findings → 输出 report
+    system_prompt: { ref: comparator }
+    input:
+      findings: "{{ state.all_findings }}"
+      partial_errors: "{{ state.merge_errors }}"
+    output_to: comparison_report
+    response_format:
+      type: object
+      required: [report]
+      properties:
+        report: { type: string }
+
+  # 步骤 6：展示
+  - id: result
+    type: ui_form
+    reads: [comparison_report]
+    fields:
+      report:
+        widget: label
+        label: "{{ state.comparison_report }}"
+
+  # 错误兜底
+  - id: show_error
+    type: ui_form
+    reads: [last_error]
+    fields:
+      err:
+        widget: label
+        label: "出错：{{ state.last_error.message }}"
+
+transitions:
+  # fan_out 节点的 transition 在编译时会被替换为广播到分支集合
+  # 这里的 dispatch → merge_findings 只是 "广播结束后去哪" 的兜底声明
+  - { from: input_form,    decider: static, to: dispatch }
+  - { from: dispatch,      decider: static, to: merge_findings }
+  - { from: merge_findings, decider: static, to: comparison }
+  - { from: comparison,    decider: static, to: result }
+  - { from: result,        decider: static, to: __end__ }
